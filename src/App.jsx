@@ -4,6 +4,7 @@ import { T } from "./i18n.js";
 import { UI } from "./ui.js";
 import NumberField from "./components/NumberField.jsx";
 import Result from "./components/Result.jsx";
+import Visualizer from "./visualizer/Visualizer.jsx";
 import {
   KIND_KEYS,
   LIMITS,
@@ -52,6 +53,7 @@ export default function App() {
   const [lang, setLang] = useState(initial?.lang ?? "fa");
   const [parts, setParts] = useState(initial?.parts ?? defaultParts());
   const [spare, setSpare] = useState(initial?.spare ?? "");
+  const [view, setView] = useState("calc");
   const [notice, setNotice] = useState("");
   const idRef = useRef(initial?.nextId ?? 10);
   const nextKey = () => ++idRef.current;
@@ -177,6 +179,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [parts, lang]);
 
+  const wallOptions = useMemo(() => {
+    const list = [];
+    parts.forEach((part, pi) => part.walls.forEach((w, wi) => {
+      const roll = resolveRoll(w);
+      if (roll && isValidWall(w)) list.push({ id: `${part.id}-${w.id}`, label: `${partTitle(pi)} · ${wallTitle(pi, wi)}`, widthCm: toCm(w.width), heightCm: toCm(w.height), rollWidthCm: roll.width });
+    }));
+    return list;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [parts, lang]);
+
   const issues = useMemo(() => {
     const list = [];
     if (!parts.some((p) => p.walls.some(isValidWall))) return list;
@@ -255,6 +267,11 @@ export default function App() {
             </label>
           </div>
         </div>
+        <div className="tabs toggle" role="tablist">
+          <button type="button" role="tab" aria-selected={view === "calc"} className={view === "calc" ? "on" : ""} onClick={() => setView("calc")}>{t.tabCalc}</button>
+          <button type="button" role="tab" aria-selected={view === "viz"} className={view === "viz" ? "on" : ""} onClick={() => setView("viz")}>{t.tabViz}</button>
+        </div>
+        <div className="calc-pane" hidden={view !== "calc"}>
         <p className="hint">{t.helpShort}</p>
 
         {parts.map((part, i) => {
@@ -386,6 +403,8 @@ export default function App() {
             ))}
           </ul>
         </details>
+        </div>
+        <Visualizer hidden={view !== "viz"} wallOptions={wallOptions} />
       </main>
     </UI.Provider>
   );

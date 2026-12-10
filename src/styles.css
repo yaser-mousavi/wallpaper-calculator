@@ -89,3 +89,15 @@ input[type="checkbox"] { width: auto; }
 .pill:disabled { opacity: .4; cursor: default; }
 .pill.danger { border-color: #a63a32; color: #a63a32; }
 .pill.danger:hover { background: #a63a32; color: #fff; }
+
+[hidden] { display: none !important; }
+.tabs { margin-top: 2px; }
+.calc-pane, .vz { display: flex; flex-direction: column; gap: 10px; }
+.grid3b { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; align-items: start; }
+.file { display: flex; align-items: center; justify-content: center; border: 1.5px dashed var(--primary); border-radius: 12px; padding: 10px; cursor: pointer; color: var(--primary); font-size: 14px; text-align: center; }
+.file input { display: none; }
+.vz-stage { position: relative; width: 100%; background: repeating-conic-gradient(#eef2f0 0 25%, #e2e8e5 0 50%) 0 0 / 16px 16px; border-radius: 10px; overflow: hidden; touch-action: none; }
+.vz-canvas { position: absolute; display: block; }
+.vz-overlay { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+.slider { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.slider input[type="range"] { padding: 0; accent-color: var(--primary); }
