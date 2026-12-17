@@ -86,14 +86,13 @@ export function buildMips(img, maxSide = 1024) {
   return { levels, aspect: h / w };
 }
 
-function sampleLevel(level, tx, ty, wrap, out) {
+function sampleLevel(level, tx, ty, out) {
   const { w, h, data } = level;
   const fx = tx - 0.5, fy = ty - 0.5;
   let x0 = Math.floor(fx), y0 = Math.floor(fy);
   const ax = fx - x0, ay = fy - y0;
   let x1 = x0 + 1, y1 = y0 + 1;
-  if (wrap) { x0 = ((x0 % w) + w) % w; x1 = ((x1 % w) + w) % w; y0 = ((y0 % h) + h) % h; y1 = ((y1 % h) + h) % h; }
-  else { x0 = x0 < 0 ? 0 : x0 >= w ? w - 1 : x0; x1 = x1 < 0 ? 0 : x1 >= w ? w - 1 : x1; y0 = y0 < 0 ? 0 : y0 >= h ? h - 1 : y0; y1 = y1 < 0 ? 0 : y1 >= h ? h - 1 : y1; }
+  x0 = ((x0 % w) + w) % w; x1 = ((x1 % w) + w) % w; y0 = ((y0 % h) + h) % h; y1 = ((y1 % h) + h) % h;
   const i00 = (y0 * w + x0) * 3, i10 = (y0 * w + x1) * 3, i01 = (y1 * w + x0) * 3, i11 = (y1 * w + x1) * 3;
   const w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay;
   out[0] = data[i00] * w00 + data[i10] * w10 + data[i01] * w01 + data[i11] * w11;
@@ -165,9 +164,68 @@ export function shadingMultiplier(room, inv, W, H, mask, strength) {
   return { mult: out, wallLuminance: med, tint };
 }
 
+function colorDistance(data, a, b) {
+  const i = a * 4, j = b * 4;
+  return Math.max(Math.abs(data[i] - data[j]), Math.abs(data[i + 1] - data[j + 1]), Math.abs(data[i + 2] - data[j + 2]));
+}
+
+// Follow wall-colored overshoot inward from each exposed mask edge. Stop at
+// the first distinct object, even on thin legs. Without evidence of an edge
+// leave the selection intact. Always read the original mask so different
+// directions cannot progressively erode an object or change undo history.
+export function refineMask(room, mask, detected = null) {
+  const { width: w, height: h, data } = room;
+  const result = mask.slice();
+  const reach = Math.max(3, Math.round(Math.max(w, h) * 0.022));
+  const trace = (start, step, available) => {
+    const wall = start - step;
+    if (colorDistance(data, wall, start) > 18) return;
+    const limit = Math.min(available, reach);
+    for (let d = 1, i = start + step; d <= limit && mask[i]; d++, i += step) {
+      const contrast = colorDistance(data, wall, i);
+      const jump = colorDistance(data, i - step, i);
+      // A blurred edge may span two pixels. Keep the stronger side of
+      // the transition and avoid jumping over a one-pixel feature.
+      const next = i + step;
+      const split = d < limit && mask[next] && jump >= 12 &&
+        colorDistance(data, i - step, next) >= 38 &&
+        colorDistance(data, wall, next) > contrast + 12;
+      if ((contrast >= 32 && jump >= 21) || split) {
+        const end = split && colorDistance(data, i, next) > jump ? d + 1 : d;
+        for (let k = 0; k < end; k++) {
+          const index = start + k * step;
+          if (detected?.[index]) break;
+          result[index] = 0;
+        }
+        return;
+      }
+      if (jump > 20 || contrast > 64) return;
+    }
+  };
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (!mask[i] || detected?.[i]) continue;
+    // A diagonal can reach the object where both straight rays pass
+    // through the excess selection around a corner.
+    const left = x, right = w - x - 1, up = y, down = h - y - 1;
+    const west = left && !mask[i - 1], east = right && !mask[i + 1];
+    const north = up && !mask[i - w], south = down && !mask[i + w];
+    if (west) trace(i, 1, right);
+    if (east) trace(i, -1, left);
+    if (north) trace(i, w, down);
+    if (south) trace(i, -w, up);
+    if (!result[i]) continue;
+    if ((west || north) && left && up && !mask[i - w - 1]) trace(i, w + 1, Math.min(right, down));
+    if ((east || north) && right && up && !mask[i - w + 1]) trace(i, w - 1, Math.min(left, down));
+    if ((west || south) && left && down && !mask[i + w - 1]) trace(i, 1 - w, Math.min(right, up));
+    if ((east || south) && right && down && !mask[i + w + 1]) trace(i, -w - 1, Math.min(left, up));
+  }
+  return result;
+}
+
 // ---------- رندر اصلی ----------
 export function renderWall(o) {
-  const { room, quad, wallW, wallH, texture, tileWidthCm, tile = "repeat", offsetX = 0, offsetY = 0, mask = null, shading = 0.8, exposure = 1, lightMatch = 0, seams = null } = o;
+  const { room, quad, wallW, wallH, texture, tileWidthCm, mask = null, shading = 0.8, exposure = 1, lightMatch = 0, seams = null } = o;
   const { width: w, height: h, data } = room;
   const inv = imageToPlane(quad, wallW, wallH);
   const out = new Uint8ClampedArray(data);
@@ -181,7 +239,6 @@ export function renderWall(o) {
   const tileH = tileWidthCm * texture.aspect;
   const texPerCm = t0.w / tileWidthCm;
   const rgb = new Float32Array(3), rgb2 = new Float32Array(3);
-  const mirror = tile === "mirror";
   let covered = 0;
 
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -196,19 +253,16 @@ export function renderWall(o) {
     if (a <= 0) continue;
     const cover = a >= 1 ? 1 : a;
 
-    let s = (u - offsetX) / tileWidthCm, t = (v - offsetY) / tileH;
-    if (mirror) {
-      s = ((s % 2) + 2) % 2; if (s > 1) s = 2 - s;
-      t = ((t % 2) + 2) % 2; if (t > 1) t = 2 - t;
-    } else { s -= Math.floor(s); t -= Math.floor(t); }
+    const s = u / tileWidthCm - Math.floor(u / tileWidthCm);
+    const t = v / tileH - Math.floor(v / tileH);
 
     const lod = Math.max(0, Math.log2(pixCm * texPerCm));
     const li = Math.min(lv.length - 1, Math.floor(lod)), fl = lod - li;
     const L = lv[li];
-    sampleLevel(L, s * L.w, t * L.h, !mirror, rgb);
+    sampleLevel(L, s * L.w, t * L.h, rgb);
     if (fl > 0.02 && li + 1 < lv.length) {
       const L2 = lv[li + 1];
-      sampleLevel(L2, s * L2.w, t * L2.h, !mirror, rgb2);
+      sampleLevel(L2, s * L2.w, t * L2.h, rgb2);
       rgb[0] += (rgb2[0] - rgb[0]) * fl; rgb[1] += (rgb2[1] - rgb[1]) * fl; rgb[2] += (rgb2[2] - rgb[2]) * fl;
     }
 
@@ -235,7 +289,6 @@ export function renderWall(o) {
 }
 
 // ---------- تشخیص خودکار وسایل جلوی دیوار ----------
-// فقط چیزهایی که «خیلی تیره‌تر» یا «رنگشان فرق دارد» وسیله حساب می‌شوند؛ سایه و براقیِ خود دیوار نه.
 export function autoMask(roomFull, quadFull, sensitivity = 50) {
   const f = Math.min(1, 640 / Math.max(roomFull.width, roomFull.height));
   const room = f < 1 ? downscale(roomFull, f) : roomFull;
@@ -250,71 +303,336 @@ export function autoMask(roomFull, quadFull, sensitivity = 50) {
     const r = data[i * 4] + 1, g = data[i * 4 + 1] + 1, b = data[i * 4 + 2] + 1, sum = r + g + b;
     Y[i] = 0.299 * r + 0.587 * g + 0.114 * b; cr[i] = r / sum; cg[i] = g / sum;
   }
-  const g = 1.6 - 1.2 * (sensitivity / 100);
-  const Ld = 0.8 * g, Lb = 1.0 * g, Cc = 0.06 * g;
-
+  const precision = Math.max(0, Math.min(1, sensitivity / 100));
+  const extra = Math.max(0, 2 * precision - 1);
+  // Estimate illumination on a smaller grid. Normalized RGB changes less
+  // under shadows than brightness alone. Exclude outliers from the wall model.
   const R = Math.max(6, Math.round(Math.max(w, h) * 0.06));
-  const medianOf = (arr) => { const v = []; for (let i = 0; i < n; i += 3) if (inside[i]) v.push(arr[i]); return median(v); };
+  const medianOf = (arr) => {
+    const samples = [];
+    for (let i = 0; i < n; i += 5) if (inside[i]) samples.push(arr[i]);
+    return median(samples);
+  };
   const gY = medianOf(Y), gr = medianOf(cr), gg = medianOf(cg);
-  const score = (bgY, bgr, bgg, i) => {
-    const lr = Math.log(Y[i] / bgY);
-    const dc = Math.hypot(cr[i] - bgr, cg[i] - bgg);
-    return Math.max(-lr / Ld, lr / Lb, dc / Cc);
+  if (!gY) return new Uint8Array(roomFull.width * roomFull.height);
+  // Raise the threshold for ambiguous shadows instead of interpreting
+  // every extra brightness variation as foreground at high precision.
+  const neutral = Math.max(gr, gg, 1 - gr - gg) - Math.min(gr, gg, 1 - gr - gg);
+  const shadowWeight = Math.max(0, Math.min(1, (0.095 - neutral) / 0.03));
+  const g = 0.94 + 0.12 * Math.min(0.5, precision) + extra * 0.45 * shadowWeight;
+  const score = (lum, red, green, bgY, bgr, bgg) => {
+    const lr = Math.log(lum / bgY);
+    const dr = red - bgr, dg = green - bgg;
+    const chroma = Math.sqrt(dr * dr + dg * dg + (dr + dg) ** 2);
+    // In dim regions require less color contrast if brightness also changes.
+    const colorLimit = 0.064 - 0.018 * Math.min(1, Math.abs(lr) / 0.55);
+    return Math.max(-lr / 0.65, lr / 0.84, chroma / colorLimit) / g;
   };
-  const globalScore = new Float32Array(n);
-  for (let i = 0; i < n; i++) if (inside[i]) globalScore[i] = score(gY, gr, gg, i);
-  let valid = new Uint8Array(n);
-  for (let i = 0; i < n; i++) if (inside[i] && globalScore[i] < 1.4) valid[i] = 1;
-
-  const local = (valid) => {
-    const mk = (arr) => { const a = new Float32Array(n); for (let i = 0; i < n; i++) if (valid[i]) a[i] = arr[i]; return blur(a, w, h, R); };
-    const bY = mk(Y), br = mk(cr), bg = mk(cg), V = blur(Float32Array.from(valid), w, h, R);
-    const sc = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      if (!inside[i]) continue;
-      sc[i] = V[i] > 0.02 ? score(bY[i] / V[i], br[i] / V[i], bg[i] / V[i], i) : globalScore[i];
-    }
-    return sc;
-  };
-  let sc = local(valid);
-  for (let i = 0; i < n; i++) if (valid[i] && sc[i] >= 1) valid[i] = 0;
-  sc = local(valid);
-
-  const m = new Uint8Array(n);
-  for (let i = 0; i < n; i++) if (inside[i] && sc[i] >= 1) m[i] = 1;
-
-  const minSize = Math.max(20, Math.round(n * 0.0004));
-  const seen = new Uint8Array(n), stack = new Int32Array(n);
-  for (let s0 = 0; s0 < n; s0++) {
-    if (!m[s0] || seen[s0]) continue;
-    let top = 0; stack[top++] = s0; seen[s0] = 1;
-    const comp = [];
-    while (top) {
-      const i = stack[--top]; comp.push(i);
-      const x = i % w, y = (i / w) | 0;
-      if (x > 0 && m[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack[top++] = i - 1; }
-      if (x < w - 1 && m[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack[top++] = i + 1; }
-      if (y > 0 && m[i - w] && !seen[i - w]) { seen[i - w] = 1; stack[top++] = i - w; }
-      if (y < h - 1 && m[i + w] && !seen[i + w]) { seen[i + w] = 1; stack[top++] = i + w; }
-    }
-    if (comp.length < minSize) for (const i of comp) m[i] = 0;
+  // A single brightness reference is only reliable on evenly lit walls.
+  const uniformLight = medianOf(Y.map((y) => Math.abs(y - gY))) < gY * 0.1;
+  const valid = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (inside[i] && score(Y[i], cr[i], cg[i], gY, gr, gg) < 1) valid[i] = 1;
   }
-  const grown = blur(Float32Array.from(m), w, h, 2, 2);
-  const small = new Uint8Array(n);
-  for (let i = 0; i < n; i++) small[i] = inside[i] ? Math.round(Math.min(1, grown[i] * 2.4) * 255) : 0;
-  return f < 1 ? upscaleMask(small, w, h, roomFull.width, roomFull.height) : small;
+  const average = (arr) => {
+    const a = new Float32Array(n);
+    for (let i = 0; i < n; i++) if (valid[i]) a[i] = arr[i];
+    return blur(a, w, h, R);
+  };
+  const bY = average(Y), br = average(cr), bg = average(cg);
+  const weight = blur(Float32Array.from(valid), w, h, R);
+  for (let i = 0; i < n; i++) {
+    if (weight[i] > 0.02) {
+      bY[i] /= weight[i]; br[i] /= weight[i]; bg[i] /= weight[i];
+    } else {
+      bY[i] = gY; br[i] = gr; bg[i] = gg;
+    }
+  }
+
+  // Classify original pixels instead of enlarging and dilating the mask.
+  // This keeps bright wall pixels out of the outline on dark wallpaper.
+  const { width, height, data: pixels } = roomFull;
+  const m = new Uint8Array(width * height);
+  const evidence = new Uint8Array(m.length);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const i = Math.floor((y + 0.5) * h / height) * w + Math.floor((x + 0.5) * w / width);
+    if (!inside[i]) continue;
+    const j = y * width + x;
+    const r = pixels[4 * j] + 1, green = pixels[4 * j + 1] + 1, b = pixels[4 * j + 2] + 1;
+    const sum = r + green + b, lum = 0.299 * r + 0.587 * green + 0.114 * b;
+    const confidence = score(lum, r / sum, green / sum, bY[i], br[i], bg[i]);
+    if (confidence >= 1) m[j] = 255;
+    // An enclosed patch can dominate its own local average. Check it
+    // against the wall as a whole before treating it as an opening.
+    const global = uniformLight || extra ? score(lum, r / sum, green / sum, gY, gr, gg) : 0;
+    if (confidence >= 0.45 || (uniformLight && global >= 0.45)) evidence[j] = 1;
+    if (extra) {
+      // A sharp cast shadow can form a rectangle too. A small color
+      // change supports an object even when the light change is modest.
+      const colorShift = Math.abs(r / sum - gr) + Math.abs(green / sum - gg);
+      const strength = Math.max(confidence, global) * g;
+      if (strength >= 1.02 - extra * 0.18 - Math.min(0.18, 4 * colorShift)) evidence[j] = 2;
+    }
+  }
+  if (extra) recoverDetails(m, roomFull, evidence, extra);
+  cleanRegions(m, roomFull, evidence);
+  recoverFurniture(m, roomFull, quadFull, g);
+  protectColumns(m, roomFull, quadFull);
+  return m;
 }
 
-export function upscaleMask(mask, w, h, nw, nh) {
-  const out = new Uint8Array(nw * nh);
-  for (let y = 0; y < nh; y++) {
-    const fy = Math.min(h - 1.001, Math.max(0, (y + 0.5) * h / nh - 0.5)), y0 = Math.floor(fy), ay = fy - y0;
-    for (let x = 0; x < nw; x++) {
-      const fx = Math.min(w - 1.001, Math.max(0, (x + 0.5) * w / nw - 0.5)), x0 = Math.floor(fx), ax = fx - x0;
-      out[y * nw + x] = mask[y0 * w + x0] * (1 - ax) * (1 - ay) + mask[y0 * w + x0 + 1] * ax * (1 - ay) + mask[(y0 + 1) * w + x0] * (1 - ax) * ay + mask[(y0 + 1) * w + x0 + 1] * ax * ay;
+// Restore lower-contrast objects only where a sharp boundary surrounds
+// them on both axes. Gradual lighting changes do not form such a boundary.
+function recoverDetails(mask, { width: w, height: h, data }, evidence, precision) {
+  const edges = new Int8Array(mask.length);
+  const radius = Math.max(1, Math.round(Math.max(w, h) / 800));
+  const minContrast = 78 - 36 * precision;
+  const scan = (length, lines, stride, lineStep, vertical) => {
+    for (let line = 0; line < lines; line++) {
+      const start = line * lineStep;
+      let first = -1, sign = 0;
+      for (let j = radius; j < length - radius; j++) {
+        const i = start + j * stride;
+        const a = (i - radius * stride) * 4, b = (i + radius * stride) * 4;
+        const delta = (data[b] - data[a] + data[b + 1] - data[a + 1] + data[b + 2] - data[a + 2]) / 3;
+        if (Math.abs(delta) < minContrast) continue;
+        const direction = Math.sign(delta);
+        if (sign === -direction && j - first < length * 0.35) {
+          for (let k = first; k <= j; k++) {
+            const index = start + k * stride;
+            if (evidence[index] !== 2) continue;
+            if (!vertical) edges[index] = sign;
+            else if (edges[index] === sign) mask[index] = 255;
+          }
+        }
+        sign = direction;
+        first = j;
+      }
+    }
+  };
+  scan(w, h, 1, w, false);
+  scan(h, w, w, 1, true);
+}
+
+// A fluted column produces alternating edges along the same slope for
+// much of the photo. Vote across rows, so a picture or furniture in front
+// of it can interrupt the grooves without breaking the column in two.
+function protectColumns(mask, { width: w, height: h, data }, quad) {
+  const inv = imageToPlane(quad, 1, 1);
+  if (!inv || Math.min(w, h) < 96) return;
+  const samples = 48, gap = Math.max(1, Math.round(Math.max(w, h) / 400));
+  const votes = new Int16Array(w), candidates = [];
+  const maxTilt = Math.round(h * 0.13);
+  for (let tilt = -maxTilt; tilt <= maxTilt; tilt += gap) {
+    votes.fill(0);
+    for (let row = 0; row < samples; row++) {
+      const y = Math.floor((row + 0.5) * h / samples);
+      const shift = Math.round((y / h - 0.5) * tilt);
+      for (let x = Math.max(0, -shift); x < Math.min(w, w - gap - shift); x++) {
+        const i = (y * w + x + shift) * 4 + 1;
+        const contrast = data[i + 4 * gap] - data[i];
+        if (Math.abs(contrast) > 28) votes[x] += Math.sign(contrast);
+      }
+    }
+
+    const run = [];
+    const finish = () => {
+      if (run.length >= 6 && run[run.length - 1] - run[0] < w * 0.16) {
+        const score = run.reduce((sum, x) => sum + Math.abs(votes[x]), 0);
+        candidates.push({ left: run[0], right: run[run.length - 1], tilt, score });
+      }
+      run.length = 0;
+    };
+    for (let x = 0; x < w; x++) {
+      if (Math.abs(votes[x]) < samples * 0.39) continue;
+      if (run.length && x - run[run.length - 1] > Math.max(4, w * 0.012)) finish();
+      const last = run[run.length - 1];
+      if (!run.length || votes[last] * votes[x] < 0) run.push(x);
+      else if (Math.abs(votes[last]) < Math.abs(votes[x])) run[run.length - 1] = x;
+    }
+    finish();
+  }
+
+  // Keep the strongest orientation for each band. If the band is at the
+  // edge, the slim return beyond it belongs to the adjacent wall plane.
+  const occupied = new Uint8Array(w);
+  for (const { left, right, tilt } of candidates.sort((a, b) => b.score - a.score)) {
+    if (occupied.subarray(left, right + 1).some(Boolean)) continue;
+    occupied.fill(1, left, right + 1);
+    for (let y = 0; y < h; y++) {
+      const shift = Math.round((y / h - 0.5) * tilt);
+      const start = left < w * 0.08 ? 0 : Math.max(0, left + shift - 2 * gap);
+      const end = right > w * 0.92 ? w : Math.min(w, right + shift + 3 * gap);
+      for (let x = start; x < end; x++) {
+        if (insideWall(inv, x + 0.5, y + 0.5, 1, 1, 0.002)) mask[y * w + x] = 255;
+      }
     }
   }
-  return out;
+}
+
+// A pale chair can look like the wall except for a thin dark rim. Require a
+// long rim, a sustained shift in color below it and two distinct side edges.
+// Work on original pixels so a narrow seam survives the preview downsampling.
+function recoverFurniture(mask, { width: w, height: h, data }, quad, threshold) {
+  const inv = imageToPlane(quad, 1, 1);
+  if (!inv || w < 64 || h < 64) return;
+  const radius = Math.max(2, Math.round(Math.min(w, h) / 120));
+  const step = Math.max(3, Math.round(h * 0.025));
+  const green = i => data[i * 4 + 1];
+  const warmth = i => {
+    const p = i * 4;
+    return (data[p] - data[p + 2]) / (data[p] + data[p + 1] + data[p + 2] + 3);
+  };
+  const top = new Int32Array(w);
+  // Keep the rim test conservative even when the main detector is sensitive.
+  const limit = Math.max(1, threshold);
+  for (let x = 0; x < w; x++) {
+    for (let y = Math.floor(h / 4); y < h - 5 * step; y++) {
+      const i = y * w + x;
+      if (green(i - radius * w) - green(i) < 24 * limit || green(i + radius * w) - green(i) < 11 * limit) continue;
+      if (!insideWall(inv, x, y, 1, 1, 0.08)) continue;
+      const wall = (warmth(i - step * w) + warmth(i - 2 * step * w)) / 2;
+      if (Math.abs(wall) > 0.11) continue;
+      let votes = 0;
+      for (let d = 1; d <= 5; d++) {
+        const shift = Math.abs(warmth(i + d * step * w) - wall);
+        if (shift > 0.02 * limit && shift < 0.09) votes++;
+      }
+      if (votes >= 3) { top[x] = y; break; }
+    }
+  }
+
+  const stride = Math.max(3, Math.round(step * 0.55));
+  const offset = Math.max(1, Math.round(radius / 3));
+  // Average over several rows so isolated marks cannot steer the boundary.
+  function sideEdge(center, y, reach) {
+    const rows = Math.min(h - y, stride);
+    let best = 12, edge = -1;
+    for (let x = Math.max(offset, center - reach); x <= Math.min(w - 1 - offset, center + reach); x++) {
+      let total = 0;
+      for (let j = y; j < y + rows; j++) {
+        const i = j * w + x;
+        total += Math.min(50, Math.abs(green(i - offset) - green(i + offset)));
+      }
+      const strength = total / rows / (1 + 0.5 * Math.abs(center - x) / reach);
+      if (strength > best) { best = strength; edge = x; }
+    }
+    return edge;
+  }
+
+  // Cushions or armrests may protrude past the back. Require repeated edges
+  // and at least some foreground evidence to extend beyond the tracked side.
+  function outerEdge(start, y, direction) {
+    let edge = start, count = 0, selected = 0;
+    for (let x = start; x >= offset && x < w - offset && Math.abs(x - start) < w * 0.105; x += direction) {
+      const i = y * w + x;
+      if (mask[i]) selected++;
+      const detail = y < h - 1 && mask[i] && Math.abs(green(i + w) - green(i - w)) > 12;
+      if (detail || Math.abs(green(i + offset) - green(i - offset)) > 24) {
+        count++;
+        if (selected && count >= 2 && count * 32 > Math.abs(x - start)) edge = x;
+      }
+    }
+    return edge;
+  }
+
+  function fillBack(a, b) {
+    const base = Math.min(top[a], top[b]), lower = Math.max(top[a], top[b]);
+    let known = 0, wall = 0;
+    for (let x = a; x <= b; x++) {
+      wall += warmth((base - 2 * step) * w + x);
+      for (let k = 1; k <= 5; k++) if (mask[(top[a] + k * step) * w + x]) known++;
+    }
+    if (known > (b - a + 1) * 2.5) return;
+    wall /= b - a + 1;
+    let left = sideEdge(a, top[a] + radius, 8 * radius);
+    let right = sideEdge(b, top[b] + radius, 8 * radius);
+    if (left < 0 || right < 0 || right - left < (b - a) * 0.7) return;
+
+    const starts = new Int32Array(h), stops = new Int32Array(h);
+    let end = h;
+    for (let y = base - radius; y < h; y++) {
+      // Stop when the wall reappears below the object.
+      if (y >= lower + 4 * step) {
+        let similar = 0;
+        for (let x = a; x <= b; x += 4) {
+          const i = y * w + x;
+          if (!mask[i] && Math.abs(warmth(i) - wall) < 0.015) similar++;
+        }
+        if (similar * 4 > (b - a + 1) * 0.65) { end = y; break; }
+      }
+      if (y >= lower + radius && (y - base) % stride === 0) {
+        const l = sideEdge(left, y, radius), r = sideEdge(right, y, radius);
+        if (l >= 0) left = l;
+        if (r >= 0) right = r;
+      }
+      starts[y] = y > base + 5 * step ? outerEdge(left, y, -1) : left;
+      stops[y] = y > base + 5 * step ? outerEdge(right, y, 1) : right;
+    }
+
+    // Bridge short breaks only when the silhouette continues on both sides.
+    for (let y = base - radius; y < end; y++) {
+      let from = starts[y], to = stops[y];
+      if (y > base + 5 * step) {
+        let leftAbove = from, leftBelow = from, rightAbove = to, rightBelow = to;
+        for (let d = 1; d <= 1.5 * step; d++) {
+          leftAbove = Math.min(leftAbove, starts[y - d]);
+          rightAbove = Math.max(rightAbove, stops[y - d]);
+          if (y + d >= end) continue;
+          leftBelow = Math.min(leftBelow, starts[y + d]);
+          rightBelow = Math.max(rightBelow, stops[y + d]);
+        }
+        from = Math.max(leftAbove, leftBelow);
+        to = Math.min(rightAbove, rightBelow);
+      }
+      for (let x = from; x <= to; x++) {
+        const expected = top[a] + (top[b] - top[a]) * (x - a) / (b - a);
+        const rim = Math.abs(top[x] - expected) < 2 * radius ? top[x] : Math.round(expected);
+        if (y >= rim && insideWall(inv, x + 0.5, y + 0.5, 1, 1, 0.002)) mask[y * w + x] = 255;
+      }
+    }
+  }
+
+  let first = -1, last = -1, count = 0;
+  for (let x = 0; x <= w; x++) {
+    if (first >= 0 && (x === w || x - last > radius * 4)) {
+      if (count > w * 0.06 && count > (last - first + 1) * 0.55) fillBack(first, last);
+      first = -1; count = 0;
+    }
+    if (!top[x] || (first >= 0 && Math.abs(top[x] - top[last]) > radius * 2)) continue;
+    if (first < 0) first = x;
+    last = x; count++;
+  }
+}
+
+// Retain enclosed details in pictures and textured furniture. Large openings
+// and gaps that look like the surrounding wall must still receive the paper.
+function cleanRegions(mask, { width: w, height: h, data }, evidence) {
+  const n = mask.length, minSize = Math.max(20, Math.round(n * 0.00015));
+  const seen = new Uint8Array(n), queue = new Int32Array(n);
+  for (const value of [255, 0]) {
+    seen.fill(0);
+    for (let seed = 0; seed < n; seed++) {
+      if (mask[seed] !== value || seen[seed]) continue;
+      let count = 1, support = 0, border = false, edges = 0;
+      queue[0] = seed;
+      seen[seed] = 1;
+      for (let head = 0; head < count; head++) {
+        const i = queue[head], x = i % w;
+        if (!x || x === w - 1 || i < w || i >= n - w) border = true;
+        if (evidence[i]) support++;
+        if (value && x && x < w - 1 && i >= w && i < n - w &&
+            (colorDistance(data, i - 1, i + 1) > 18 || colorDistance(data, i - w, i + w) > 18)) edges++;
+        if (x && mask[i - 1] === value && !seen[i - 1]) { seen[i - 1] = 1; queue[count++] = i - 1; }
+        if (x < w - 1 && mask[i + 1] === value && !seen[i + 1]) { seen[i + 1] = 1; queue[count++] = i + 1; }
+        if (i >= w && mask[i - w] === value && !seen[i - w]) { seen[i - w] = 1; queue[count++] = i - w; }
+        if (i < n - w && mask[i + w] === value && !seen[i + w]) { seen[i + w] = 1; queue[count++] = i + w; }
+      }
+      const remove = value && (count < minSize || (!border && edges < Math.sqrt(count) * 0.35));
+      const fill = !value && !border && count <= n * 0.015 && (count < minSize || support > count * 0.65);
+      if (remove || fill) for (let j = 0; j < count; j++) mask[queue[j]] = 255 - value;
+    }
+  }
 }
 
 // ---------- صاف کردن نور و رنگِ عکس کاغذ (گرادیان و وینیت باعث خط درز در کاشی‌کاری می‌شوند) ----------
@@ -357,16 +675,42 @@ export function flattenTexture(img, amount = 1) {
   return { width: w, height: h, data: out };
 }
 
-// ---------- هماهنگ کردن نسبت چهارگوش با اندازه واقعی دیوار (دو گوشه‌ی بالا را بالا/پایین می‌برد) ----------
-export function fitAspect(quad, W, H) {
-  const [tl, tr, br, bl] = quad;
-  const widthPx = (Math.hypot(tr.x - tl.x, tr.y - tl.y) + Math.hypot(br.x - bl.x, br.y - bl.y)) / 2;
-  const targetH = (widthPx * H) / W;
-  const move = (top, bottom) => {
-    const dx = top.x - bottom.x, dy = top.y - bottom.y, len = Math.hypot(dx, dy) || 1;
-    return { x: bottom.x + (dx / len) * targetH, y: bottom.y + (dy / len) * targetH };
-  };
-  return [move(tl, bl), move(tr, br), br, bl];
+// An approximate scale based on the mean lengths of opposing edges.
+export function estimateWall([a, b, c, d]) {
+  const length = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+  const ratio = (length(a, b) + length(c, d)) / Math.max(1, length(a, d) + length(b, c));
+  return { wallW: 245 * ratio, wallH: 245, tileWidthCm: 53 };
+}
+
+// Distance to the whole segment keeps fast strokes continuous. Only the
+// outer pixel is anti-aliased, regardless of the brush diameter.
+export function brushStroke(mask, w, h, from, to, radius, erase, marks = null) {
+  const dx = to.x - from.x, dy = to.y - from.y, len2 = dx * dx + dy * dy;
+  const r = radius + 0.5;
+  const left = Math.max(0, Math.floor(Math.min(from.x, to.x) - r));
+  const top = Math.max(0, Math.floor(Math.min(from.y, to.y) - r));
+  const right = Math.min(w, Math.ceil(Math.max(from.x, to.x) + r));
+  const bottom = Math.min(h, Math.ceil(Math.max(from.y, to.y) + r));
+  for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) {
+    const u = x + 0.5 - from.x, v = y + 0.5 - from.y;
+    const t = len2 ? Math.min(1, Math.max(0, (u * dx + v * dy) / len2)) : 0;
+    const distance = Math.hypot(u - t * dx, v - t * dy);
+    if (distance >= r) continue;
+    const a = Math.round(255 * Math.min(1, r - distance)), i = y * w + x;
+    // Record explicit user choices, including strokes on an already selected area.
+    if (marks && a >= 128) marks[i] = erase ? 1 : 2;
+    mask[i] = erase ? Math.min(mask[i], 255 - a) : Math.max(mask[i], a);
+  }
+  return { left, top, right, bottom };
+}
+
+export function applyManualMarks(detected, marks) {
+  if (!marks) return detected;
+  const combined = detected.slice();
+  for (let i = 0; i < combined.length; i++) {
+    if (marks[i]) combined[i] = marks[i] === 2 ? 255 : 0;
+  }
+  return combined;
 }
 
 // ---------- ابزارهای تصویر ----------

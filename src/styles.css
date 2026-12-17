@@ -93,7 +93,6 @@ input[type="checkbox"] { width: auto; }
 [hidden] { display: none !important; }
 .tabs { margin-top: 2px; }
 .calc-pane, .vz { display: flex; flex-direction: column; gap: 10px; }
-.grid3b { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; align-items: start; }
 .file { display: flex; align-items: center; justify-content: center; border: 1.5px dashed var(--primary); border-radius: 12px; padding: 10px; cursor: pointer; color: var(--primary); font-size: 14px; text-align: center; }
 .file input { display: none; }
 .vz-stage { position: relative; width: 100%; background: repeating-conic-gradient(#eef2f0 0 25%, #e2e8e5 0 50%) 0 0 / 16px 16px; border-radius: 10px; overflow: hidden; touch-action: none; }
@@ -101,3 +100,13 @@ input[type="checkbox"] { width: auto; }
 .vz-overlay { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
 .slider { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
 .slider input[type="range"] { padding: 0; accent-color: var(--primary); }
+
+.vz-plane { position: absolute; inset: 0; }
+.vz-cursor { position: absolute; transform: translate(-50%, -50%); pointer-events: none; border: 2px solid; border-radius: 50%; box-shadow: 0 0 0 1px #222, inset 0 0 0 1px #222; }
+.vz-zoom, .vz-brush { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; }
+.vz-zoom button { min-width: 40px; min-height: 40px; padding: 4px 10px; border: 0; border-radius: 10px; background: var(--tint); color: var(--deep); font: inherit; cursor: pointer; }
+.vz-zoom button[aria-pressed="true"] { background: var(--primary); color: white; }
+.vz-zoom button:disabled { opacity: .45; }
+.vz-brush .slider { flex: 1; min-width: 120px; }
+.vz-brush .check { min-height: 44px; padding-inline: 8px; background: var(--tint); border-radius: 10px; }
+.vz-brush .check:has(:checked) { color: #962e20; background: #ffede8; }

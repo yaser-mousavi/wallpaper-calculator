@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { buildMips, renderWall, autoMask, isConvexQuad, planeToImage, imageToPlane, downscale, flattenTexture, fitAspect } from "../src/visualizer/engine.js";
+import { buildMips, renderWall, autoMask, isConvexQuad, planeToImage, imageToPlane, downscale, flattenTexture, estimateWall, brushStroke, refineMask } from "../src/visualizer/engine.js";
 
 const problems = [];
 const check = (cond, name, info = "") => { if (!cond) problems.push(`${name} ${info}`); else console.log("PASS", name); };
@@ -189,11 +189,109 @@ check(!isConvexQuad([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 10 }, { x: 0,
   check(Math.abs(ya - yb) / ya < 0.06, "هماهنگی رنگ روشنایی کاغذ را عوض نمی‌کند", `${ya.toFixed(0)} ← ${yb.toFixed(0)}`);
 }
 
-// ===== ۹d) هماهنگ کردن نسبت چهارگوش با اندازه واقعی =====
 {
-  const q = [{ x: 100, y: 300 }, { x: 900, y: 300 }, { x: 900, y: 600 }, { x: 100, y: 600 }];
-  const f = fitAspect(q, 400, 245);
-  check(Math.abs(f[0].y - (600 - 490)) < 1e-6 && f[2].y === 600 && f[0].x === 100, "نسبت چهارگوش با ۴۰۰×۲۴۵ سانت هماهنگ می‌شود", `بالا ${f[0].y}`);
+  const quad = FRONT(800, 400);
+  const wall = estimateWall(quad);
+  assert.equal(wall.wallW / wall.wallH, 2);
+  assert.deepEqual(quad, FRONT(800, 400));
+
+  const m = new Uint8Array(100 * 100);
+  const a = { x: 4.5, y: 4.5 }, b = { x: 95.5, y: 95.5 };
+  brushStroke(m, 100, 100, a, b, 2, false);
+  for (let i = 4; i <= 95; i++) assert.equal(m[i * 101], 255);
+  brushStroke(m, 100, 100, a, b, 1, true);
+  assert.equal(m[5050], 0);
+  assert.ok(m[5052] > 0);
+  assert.equal(m[5054], 0);
+}
+
+{
+  const w = 1000, h = 480, room = solidImg(w, h, [230, 230, 230]);
+  for (let y = 80; y < 400; y++) for (let x = 450; x < 820; x++) {
+    const object = x >= 561 && x < 683 && y >= 151 && y < 305;
+    room.data.set(object ? [104, 92, 83] : [144, 144, 144], (y * w + x) * 4);
+  }
+  const quad = FRONT(w, h), mask = autoMask(room, quad);
+  const result = renderWall({ room, quad, ...estimateWall(quad), mask, shading: 0,
+    texture: buildMips(solidImg(16, 16, [15, 20, 25])) }).image;
+  for (let y = 151; y < 305; y++) {
+    for (const x of [561, 600, 682]) assert.equal(mask[y * w + x], 255, "object in shadow");
+    for (const x of [500, 559, 560, 683, 684, 750]) {
+      assert.equal(mask[y * w + x], 0, "wall in shadow");
+      assert.ok(lum(result, x, y) < 22, "no bright fringe");
+    }
+  }
+}
+
+{
+  const w = 100, room = solidImg(w, w, [240, 240, 240]), quad = FRONT(w, w);
+  const mask = new Uint8Array(w * w);
+  for (let y = 30; y < 70; y++) {
+    mask.fill(255, y * w + 28, y * w + 72);
+    for (let x = 30; x < 70; x++) room.data.set([55, 55, 55], (y * w + x) * 4);
+  }
+  const image = renderWall({ room, quad, ...estimateWall(quad), mask: refineMask(room, mask), shading: 0,
+    texture: buildMips(solidImg(16, 16, [15, 20, 25])) }).image;
+  for (const x of [28, 29, 70, 71]) assert.ok(lum(image, x, 50) < 22, "manual fringe");
+  for (const x of [30, 69]) assert.ok(Math.abs(lum(image, x, 50) - 55) <= 1, "object edge");
+}
+
+// Wide, uneven brush overlap on a dim wall with reflected light.
+{
+  const w = 1280, h = 160, room = solidImg(w, h, [136, 128, 117]);
+  const mask = new Uint8Array(w * h);
+  for (let y = 10; y < 145; y++) {
+    mask.fill(255, y * w + 445, y * w + 807);
+    mask.fill(255, y * w + 950, y * w + 985);
+    for (let x = 464; x < 788; x++) {
+      if (y >= 30 && y < 125) room.data.set([12, 24, 55], (y * w + x) * 4);
+      else if (y < 30) {
+        const fall = Math.round((y - 10) * 1.4);
+        room.data.set([136 - fall, 128 - fall, 117 - fall], (y * w + x) * 4);
+      }
+    }
+    room.data.set([23, 18, 13], (y * w + 967) * 4);
+  }
+  const original = mask.slice();
+  const clean = refineMask(room, mask);
+  assert.deepEqual(mask, original, "preserve brush selections for undo");
+  for (let y = 10; y < 145; y++) {
+    assert.equal(clean[y * w + 967], 255, "one-pixel stand remains");
+    assert.equal(clean[y * w + 966], 0);
+    assert.equal(clean[y * w + 968], 0);
+  }
+  for (const x of [445, 463, 788, 806]) {
+    for (const y of [10, 29, 125, 144]) assert.equal(clean[y * w + x], 0, "corner " + x + "," + y);
+  }
+  for (const x of [464, 600, 787]) {
+    assert.equal(clean[29 * w + x], 0);
+    assert.equal(clean[30 * w + x], 255);
+    assert.equal(clean[124 * w + x], 255);
+    assert.equal(clean[125 * w + x], 0);
+  }
+  const image = renderWall({ room, quad: FRONT(w, h), ...estimateWall(FRONT(w, h)),
+    mask: clean, shading: 0, texture: buildMips(solidImg(16, 16, [40, 35, 29])) }).image;
+  for (let y = 17; y < 30; y++) assert.equal(image.data[(y * w + 600) * 4], 40, "paper reaches TV");
+  assert.equal(image.data[(30 * w + 600) * 4], 12, "first row of TV stays intact");
+  assert.deepEqual(refineMask(solidImg(w, h, [135, 130, 120]), mask), mask, "no edge, no trimming");
+}
+
+// A framed print with a low-contrast patch and an actual opening.
+{
+  const w = 400, h = 300;
+  const room = solidImg(w, h, [160, 160, 160]);
+  for (let y = 70; y < 150; y++) for (let x = 70; x < 200; x++) {
+    const patch = y >= 90 && y < 120 && x >= 90 && x < 120;
+    const opening = y >= 90 && y < 120 && x >= 150 && x < 180;
+    const gray = opening ? 160 : patch ? 107 : 25;
+    room.data.set([gray, gray, gray], (y * w + x) * 4);
+  }
+  const detected = autoMask(room, FRONT(w, h));
+  assert.equal(detected[100 * w + 100], 255, "preserve print details");
+  assert.equal(detected[100 * w + 160], 0, "wall visible through an opening");
+  const mixed = detected.slice();
+  mixed[100 * w + 75] = 0;
+  assert.deepEqual(refineMask(room, mixed, detected), mixed, "honor eraser and automatic details");
 }
 
 // ===== ۱۰) سرعت (Node) =====

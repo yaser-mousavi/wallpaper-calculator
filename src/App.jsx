@@ -179,16 +179,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [parts, lang]);
 
-  const wallOptions = useMemo(() => {
-    const list = [];
-    parts.forEach((part, pi) => part.walls.forEach((w, wi) => {
-      const roll = resolveRoll(w);
-      if (roll && isValidWall(w)) list.push({ id: `${part.id}-${w.id}`, label: `${partTitle(pi)} · ${wallTitle(pi, wi)}`, widthCm: toCm(w.width), heightCm: toCm(w.height), rollWidthCm: roll.width });
-    }));
-    return list;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [parts, lang]);
-
   const issues = useMemo(() => {
     const list = [];
     if (!parts.some((p) => p.walls.some(isValidWall))) return list;
@@ -404,7 +394,7 @@ export default function App() {
           </ul>
         </details>
         </div>
-        <Visualizer hidden={view !== "viz"} wallOptions={wallOptions} />
+        <Visualizer hidden={view !== "viz"} />
       </main>
     </UI.Provider>
   );
