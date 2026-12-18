@@ -330,6 +330,137 @@ export function renderWall(o) {
 }
 
 // ---------- تشخیص خودکار وسایل جلوی دیوار ----------
+// Repeated print can break a wall into hundreds of disconnected regions.
+// Look for texture with the wall's chroma across many upper-wall patches.
+// A single busy object or a set of vertical grooves is insufficient evidence.
+function recoverPatternedWall({ w, h, data, gradients, inside, area, top, bottom, main, wall, steps, queue,
+  regions, label, background }) {
+  const size = 16, cols = Math.ceil(w / size), rows = Math.ceil(h / size);
+  const patches = new Uint8Array(cols * rows), similar = new Uint8Array(w * h);
+  const red = main.r - main.g, blue = main.b - main.g;
+  const dark = main.g * 0.27, middle = (top + bottom) / 2;
+  let textured = 0, dense = 0;
+  for (let by = 0; by < rows; by++) for (let bx = 0; bx < cols; bx++) {
+    let count = 0, matches = 0, edges = 0, horizontal = 0, vertical = 0;
+    const right = Math.min(w, (bx + 1) * size), end = Math.min(h, (by + 1) * size);
+    for (let y = by * size; y < end; y++) for (let x = bx * size; x < right; x++) {
+      const i = y * w + x;
+      if (!inside[i]) continue;
+      count++;
+      const g = data[4 * i + 1];
+      if (g < dark || Math.abs(data[4 * i] - g - red) > 9 || Math.abs(data[4 * i + 2] - g - blue) > 9) continue;
+      similar[i] = 1;
+      matches++;
+      if (gradients[i] <= 15) continue;
+      edges++;
+      if (colorDistance(data, i - 1, i + 1) > 15) horizontal++;
+      if (colorDistance(data, i - w, i + w) > 15) vertical++;
+    }
+    if (count < size * size / 4 || matches < count * 0.86) continue;
+    patches[by * cols + bx] = 1;
+    if (by * size > top + 0.55 * (bottom - top) || edges < count * 0.09 ||
+        Math.min(horizontal, vertical) < count * 0.035) continue;
+    textured++;
+    if (edges > count * 0.44) dense++;
+  }
+  if (textured < Math.max(6, area * 0.1 / (size * size))) return;
+
+  // Sparse motifs have weaker edges than switches and frames. Dense print
+  // under a spotlight can have very strong edges even on a flat surface.
+  const densePrint = dense > textured * 0.1;
+  function nearCorner(i) {
+    let hits = 0;
+    for (const step of steps) {
+      for (let j = i + step, k = 1; k <= 12 && inside[j]; k++, j += step) {
+        if (gradients[j] > 48) { hits++; break; }
+      }
+      if (hits >= 2) return true;
+    }
+    return false;
+  }
+
+  // A large smooth panel inside the print can be a chair or a door in
+  // the same color. Do not reconnect it just because the hue matches.
+  const panels = new Uint8Array(background.length);
+  for (const region of regions) {
+    if (background[region.id]) continue;
+    // Print fades away from the light. Let a patch with compatible
+    // brightness and texture reconnect through the same color checks.
+    const sameSurface = Math.abs(region.g - main.g) < Math.max(16, 0.25 * main.g) &&
+      Math.abs(region.texture - main.texture) < 1.8;
+    if (!sameSurface) panels[region.id] = 1;
+  }
+  const allowed = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    if (!inside[i]) continue;
+    const g = data[4 * i + 1];
+    if (g < dark || panels[label[i]]) continue;
+    if (!wall[i]) {
+      if (!similar[i] || (densePrint && g < main.g * 0.82)) continue;
+      const bx = Math.floor(x / size), cell = Math.floor(y / size) * cols + bx;
+      if (!(patches[cell] || patches[cell - cols] || patches[cell + cols] ||
+          (bx && patches[cell - 1]) || (bx + 1 < cols && patches[cell + 1]))) continue;
+      if (!densePrint && (gradients[i] > 49 || nearCorner(i))) continue;
+    }
+    // A dark bezel can merge with the wall through a soft cast shadow.
+    // Use relative contrast near black and reject a shift in shadow color.
+    if (densePrint && g < main.g * 0.85) {
+      if (gradients[i] > 0.25 * g + 2 || data[4 * i] - g > red + 6) continue;
+      if (g < main.g * 0.66 && Math.abs(data[4 * i + 2] - g - blue) > 4) continue;
+    }
+    allowed[i] = 1;
+  }
+
+  // Start only on previously identified wall. Seal narrow leaks, flood
+  // the connected print, then restore the one-pixel rim at object edges.
+  const open = new Uint8Array(w * h);
+  let head = 0, end = 0;
+  for (let i = 0; i < open.length; i++) {
+    if (!allowed[i]) continue;
+    let solid = true;
+    for (const step of steps) if (inside[i + step] && !allowed[i + step]) { solid = false; break; }
+    if (!solid) continue;
+    open[i] = 1;
+    if (wall[i] && i < w * middle && data[4 * i + 1] > main.g * 0.83) queue[end++] = i;
+  }
+  if (end < area * 0.02) return;
+  wall.fill(0);
+  for (let j = 0; j < end; j++) wall[queue[j]] = 1;
+  while (head < end) {
+    const i = queue[head++];
+    for (const step of steps) {
+      const k = i + step;
+      if (!open[k] || wall[k]) continue;
+      wall[k] = 1;
+      queue[end++] = k;
+    }
+  }
+  const interior = end;
+  for (let j = 0; j < interior; j++) for (const step of steps) {
+    const k = queue[j] + step;
+    if (!allowed[k] || wall[k]) continue;
+    wall[k] = 1;
+    queue[end++] = k;
+  }
+
+  // Finish within smooth shadows without crossing an object outline.
+  head = 0;
+  for (let pass = 0; pass < 5; pass++) {
+    const stop = end;
+    while (head < stop) {
+      const i = queue[head++];
+      for (const step of steps) {
+        const k = i + step;
+        if (wall[k] || !similar[k] || panels[label[k]] || data[4 * k + 1] < main.g * 0.38 ||
+            colorDistance(data, i, k) > 7) continue;
+        wall[k] = 1;
+        queue[end++] = k;
+      }
+    }
+  }
+}
+
 // A large, connected area of gradual color change is a better reference
 // than mean color when a door or piece of furniture fills much of the quad.
 // Work on a bounded grid and keep the original illumination model as a
@@ -445,6 +576,8 @@ function connectedWall(room, quad, precision) {
     const dr = r / (r + g + b) - redRatio, dg = g / (r + g + b) - greenRatio;
     if (Math.max(Math.abs(dr), Math.abs(dg), Math.abs(dr + dg)) > colorLimit) wall[i] = 0;
   }
+  recoverPatternedWall({ w, h, data, gradients, inside, area, top, bottom, main, wall, steps, queue,
+    regions, label, background });
   const mask = new Uint8Array(n);
   const minSize = Math.max(12, n * 0.00023);
   for (let i = 0; i < n; i++) {
@@ -659,7 +792,9 @@ function protectColumns(mask, { width: w, height: h, data }, quad) {
   for (let tilt = -maxTilt; tilt <= maxTilt; tilt += gap) {
     votes.fill(0);
     for (let row = 0; row < samples; row++) {
-      const y = Math.floor((row + 0.5) * h / samples);
+      // Stagger the sample within each band. Equally spaced samples can
+      // repeatedly hit the same phase of a print and invent a column.
+      const y = Math.floor((row + (row * 0.618034 + 0.5) % 1) * h / samples);
       const shift = Math.round((y / h - 0.5) * tilt);
       for (let x = Math.max(0, -shift); x < Math.min(w, w - gap - shift); x++) {
         const i = (y * w + x + shift) * 4 + 1;

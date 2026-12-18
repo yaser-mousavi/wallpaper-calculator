@@ -328,6 +328,31 @@ check(!isConvexQuad([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 10 }, { x: 0,
   }
 }
 
+// The same ink covers sparse motifs and a dense reflective print.
+// Dark frames and pale furniture have the same tint as the wall.
+for (const dense of [false, true]) {
+  const w = 640, h = 400, room = solidImg(w, h, [105, 100, 94]);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const motif = dense
+      ? x > 300 && (Math.floor(x / 4) + Math.floor(y / 4)) % 2 === 0
+      : Math.hypot(x % 32 - 16, y % 32 - 16) < 9;
+    let v = 90 + Math.floor(25 * x / w) + (motif ? (dense ? 85 : 31) : 0);
+    if (x >= 162 && x < 232 && y >= 82 && y < 158) v = 24;
+    if (x >= 345 && x < 530 && y >= 253) v = 163;
+    room.data.set([v + 5, v, v - 6, 255], (y * w + x) * 4);
+  }
+  for (const sensitivity of [50, 100]) {
+    const mask = autoMask(room, FRONT(w, h), sensitivity);
+    let remaining = 0;
+    for (let y = 65; y < 223; y++) for (let x = 320; x < 550; x++) {
+      if (mask[y * w + x]) remaining++;
+    }
+    assert.ok(remaining < 100, "printed wall classified as an object");
+    assert.equal(mask[120 * w + 190], 255, "keep contrasting frame");
+    assert.equal(mask[300 * w + 440], 255, "keep pale furniture");
+  }
+}
+
 // ===== ۱۰) سرعت (Node) =====
 {
   const room = solidImg(1200, 1600, [200, 195, 185]), q = FRONT(1200, 1600), tex = buildMips(checker(8, 64));
