@@ -294,6 +294,40 @@ check(!isConvexQuad([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 10 }, { x: 0,
   assert.deepEqual(refineMask(room, mixed, detected), mixed, "honor eraser and automatic details");
 }
 
+// A cropped repeat must tile at its original scale, including odd mip sizes.
+{
+  const img = solidImg(251, 105, [0, 0, 0]);
+  for (let y = 0; y < 105; y++) for (let x = 0; x < 251; x++) {
+    const v = ((x % 151) * 47 + y * 73) % 251;
+    img.data.fill(v, (y * 251 + x) * 4, (y * 251 + x) * 4 + 3);
+  }
+  const tex = buildMips(img);
+  assert.equal(tex.repeatX, 151 / 251);
+  assert.equal(tex.aspect, 105 / 251);
+  const stripe = solidImg(5, 3, [0, 0, 0]);
+  stripe.data[14 * 4] = 255;
+  assert.ok(Math.abs(buildMips(stripe).levels.at(-1).data[0] - 1 / 15) < 1e-6);
+}
+
+// A light door with a contrasting frame and interior details is a single
+// foreground region, even where the interior has the same color as the wall.
+{
+  const room = solidImg(600, 400, [176, 171, 167]);
+  for (let y = 110; y < 370; y++) for (let x = 365; x < 509; x++) {
+    const border = x < 372 || x >= 502 || y < 117;
+    const v = border ? 210 : y > 270 ? (x * 19 + y * 41) % 255 : 176;
+    room.data.fill(v, (y * 600 + x) * 4, (y * 600 + x) * 4 + 3);
+  }
+  const quad = FRONT(600, 400);
+  const mask = autoMask(room, quad, 100);
+  assert.equal(mask[150 * 600 + 418], 255);
+  assert.equal(mask[150 * 600 + 355], 0);
+  const rendered = renderWall({ room, quad, mask, ...estimateWall(quad), texture: buildMips(checker(8, 24)) });
+  for (let i = 0; i < mask.length; i++) if (mask[i] === 255) {
+    for (let c = 0; c < 4; c++) assert.equal(rendered.image.data[4 * i + c], room.data[4 * i + c]);
+  }
+}
+
 // ===== ۱۰) سرعت (Node) =====
 {
   const room = solidImg(1200, 1600, [200, 195, 185]), q = FRONT(1200, 1600), tex = buildMips(checker(8, 64));

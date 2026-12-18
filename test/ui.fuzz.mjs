@@ -32,6 +32,8 @@ const report = (kind, info = "") => { const k = kind; if (!problems.has(k)) prob
 function makeWindow(url = "http://localhost/") {
   const dom = new JSDOM('<!doctype html><div id="root"></div>', { url, runScripts: "outside-only", pretendToBeVisual: true });
   const w = dom.window;
+  w.TextEncoder ??= TextEncoder;
+  w.TextDecoder ??= TextDecoder;
   w.confirm = () => true;
   w.eval(code);
   w.__errors = [];

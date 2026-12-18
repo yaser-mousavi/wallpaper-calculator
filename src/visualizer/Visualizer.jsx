@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useUi } from "../ui.js";
-import { buildMips, renderWall, autoMask, refineMask, downscale, downscaleMask, flattenTexture, estimateWall, brushStroke, applyManualMarks, isConvexQuad } from "./engine.js";
+import { buildMips, renderWall, autoMask, detectConnected, refineMask, downscale, downscaleMask, flattenTexture, estimateWall, brushStroke, applyManualMarks, isConvexQuad } from "./engine.js";
 
 const PROCESS_MAX = 1280;
 const PREVIEW_SCALE = 0.4;
@@ -15,7 +15,7 @@ async function loadImageData(file, maxSide) {
       const url = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => { resolve(img); setTimeout(() => URL.revokeObjectURL(url), 0); };
-      img.onerror = () => reject(new Error("decode"));
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("decode")); };
       img.src = url;
     });
   }
@@ -25,8 +25,8 @@ async function loadImageData(file, maxSide) {
   const c = document.createElement("canvas");
   c.width = w; c.height = h;
   const ctx = c.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(src, 0, 0, w, h);
-  if (src.close) src.close();
+  try { ctx.drawImage(src, 0, 0, w, h); }
+  finally { src.close?.(); }
   const d = ctx.getImageData(0, 0, w, h);
   return { width: w, height: h, data: d.data };
 }
@@ -54,6 +54,9 @@ export default function Visualizer({ hidden }) {
   const [interacting, setInteracting] = useState(false);
   const [pending, setPending] = useState(false);
   const [busy, setBusy] = useState("");
+  const uploads = useRef(new Map());
+  const [loading, setLoading] = useState(false);
+  const liveResult = useRef(null);
   const [error, setError] = useState("");
   const [erase, setErase] = useState(false);
   const [pan, setPan] = useState(false);
@@ -85,11 +88,21 @@ export default function Visualizer({ hidden }) {
 
   const bump = () => setMaskVersion((x) => x + 1);
 
-  const onPickRoom = async (file) => {
+  const pickImage = async (input, kind) => {
+    const file = input.files?.[0];
     if (!file) return;
-    setError(""); setBusy(v.loading);
+    input.value = "";
+    // The two inputs can decode concurrently. Only the most recent file
+    // from each input owns its result, error and loading state.
+    const request = Symbol();
+    uploads.current.set(kind, request);
+    setError(""); setLoading(true);
     try {
-      const img = await loadImageData(file, PROCESS_MAX);
+      const img = await loadImageData(file, kind === "room" ? PROCESS_MAX : 1024);
+      if (uploads.current.get(kind) !== request) return;
+      if (kind === "paper") { setPaperRaw(img); return; }
+      latestDetection.current = null;
+      liveResult.current = null;
       setDetection(null); setLiveMask(null); marksRef.current = null;
       detectedRef.current = null;
       maskRef.current = new Uint8Array(img.width * img.height);
@@ -98,14 +111,12 @@ export default function Visualizer({ hidden }) {
       setView(FULL_VIEW); setPan(false); setErase(false); setShowMask(false); setCompare(100);
       pointers.current.clear(); dragRef.current = null; setInteracting(false);
       setRoom(img); setQuad(defaultQuad(img.width, img.height)); setTool("corners"); bump();
-    } catch { setError(v.errorImage); }
-    setBusy("");
-  };
-  const onPickPaper = async (file) => {
-    if (!file) return;
-    setError(""); setBusy(v.loading);
-    try { setPaperRaw(await loadImageData(file, 1024)); } catch { setError(v.errorImage); }
-    setBusy("");
+    } catch {
+      if (uploads.current.get(kind) === request) setError(v.errorImage);
+    } finally {
+      if (uploads.current.get(kind) === request) uploads.current.delete(kind);
+      setLoading(uploads.current.size > 0);
+    }
   };
 
   // اندازه‌ی بوم‌ها و عکس «قبل»
@@ -197,8 +208,8 @@ export default function Visualizer({ hidden }) {
     const c = overlayRef.current, r = c.getBoundingClientRect(), s = c.width / r.width;
     return { x: (e.clientX - r.left) * s - pad, y: (e.clientY - r.top) * s - pad, s };
   };
-  const pushHistory = (snapshot = maskRef.current.slice()) => {
-    historyRef.current.push({ mask: snapshot, detected: detectedRef.current, marks: marksRef.current, sens });
+  const pushHistory = (snapshot = maskRef.current.slice(), corners = quad) => {
+    historyRef.current.push({ mask: snapshot, detected: detectedRef.current, marks: marksRef.current, sens, quad: corners });
     if (historyRef.current.length > 12) historyRef.current.shift();
     setCanUndo(true);
   };
@@ -242,7 +253,7 @@ export default function Visualizer({ hidden }) {
       quad.forEach((q, i) => { const d = Math.hypot(q.x - p.x, q.y - p.y); if (d < bd) { bd = d; best = i; } });
       if (best < 0) return;
       if (detection) finishDetection(detection);
-      dragRef.current = { index: best, id: e.pointerId };
+      dragRef.current = { index: best, id: e.pointerId, original: quad };
       setInteracting(true);
       return;
     }
@@ -273,7 +284,7 @@ export default function Visualizer({ hidden }) {
       const p = toPoint(e);
       const x = Math.min(room.width * 1.1, Math.max(-room.width * 0.1, p.x)), y = Math.min(room.height * 1.1, Math.max(-room.height * 0.1, p.y));
       const next = quad.map((q, i) => (i === d.index ? { x, y } : q));
-      if (isConvexQuad(next)) setQuad(next);
+      if (isConvexQuad(next)) { d.next = next; setQuad(next); }
       return;
     }
     if (!pointers.current.has(e.pointerId)) return;
@@ -287,6 +298,13 @@ export default function Visualizer({ hidden }) {
     const d = dragRef.current;
     if (editing && !pointers.current.delete(e.pointerId)) return;
     if (!editing && d?.id !== e.pointerId) return;
+    if (d?.next) {
+      if (e.type !== "pointerup") setQuad(d.original);
+      else if (detectedRef.current) {
+        pushHistory(maskRef.current.slice(), d.original);
+        finishDetection({ room, quad: d.next, value: sens });
+      }
+    }
     if (d?.snapshot) {
       if (e.type === "pointerup") {
         stroke(d, toPoint(e));
@@ -316,6 +334,7 @@ export default function Visualizer({ hidden }) {
     const prev = historyRef.current.pop();
     if (prev) {
       setDetection(null); setLiveMask(null); setSens(prev.sens);
+      if (prev.detected) setQuad(prev.quad);
       maskRef.current = prev.mask; detectedRef.current = prev.detected;
       marksRef.current = prev.marks; bump();
     }
@@ -334,15 +353,19 @@ export default function Visualizer({ hidden }) {
     setSens(value);
     setDetection({ value, live, room, quad });
   };
-  const finishDetection = ({ room, quad, value }) => {
-    const detected = autoMask(room, quad, value);
+  const finishDetection = (request) => {
+    const { room, quad, value } = request;
+    const cached = liveResult.current;
+    const detected = cached?.request === request ? cached.mask : autoMask(room, quad, value);
+    liveResult.current = null;
+    latestDetection.current = null;
     detectedRef.current = detected;
     maskRef.current = applyManualMarks(detected, marksRef.current);
     setLiveMask(null); setDetection(null); bump();
   };
   useEffect(() => {
     latestDetection.current = detection;
-    if (!detection) return;
+    if (!detection) { liveResult.current = null; return; }
     // Keep one frame scheduled even when input events arrive faster than
     // the display refreshes. Only the full-resolution pass waits for idle.
     if (detection.live && previewFrame.current === null) {
@@ -351,6 +374,12 @@ export default function Visualizer({ hidden }) {
         const request = latestDetection.current;
         if (!request?.live) return;
         const { value, room, quad } = request;
+        const mask = detectConnected(room, quad, value);
+        if (mask) {
+          liveResult.current = { request, mask };
+          setLiveMask(applyManualMarks(mask, marksRef.current));
+          return;
+        }
         const small = previewRef.current;
         const corners = quad.map(({ x, y }) => ({ x: x * small.width / room.width, y: y * small.height / room.height }));
         const preview = autoMask(small, corners, value);
@@ -390,11 +419,11 @@ export default function Visualizer({ hidden }) {
         <h2>{v.title}</h2>
         <p className="muted small">{v.intro}</p>
         <div className="grid2">
-          <label className="file"><span>{v.pickRoom}</span><input type="file" accept="image/*" onChange={(e) => onPickRoom(e.target.files?.[0])} /></label>
-          <label className="file"><span>{v.pickPaper}</span><input type="file" accept="image/*" onChange={(e) => onPickPaper(e.target.files?.[0])} /></label>
+          <label className="file"><span>{v.pickRoom}</span><input type="file" accept="image/*" onChange={(e) => pickImage(e.target, "room")} /></label>
+          <label className="file"><span>{v.pickPaper}</span><input type="file" accept="image/*" onChange={(e) => pickImage(e.target, "paper")} /></label>
         </div>
         {error && <small className="err">{error}</small>}
-        {(busy || (detection && !detection.live)) && <small className="words" role="status">{detection ? v.detecting : busy}</small>}
+        {(loading || busy || (detection && !detection.live)) && <small className="words" role="status">{loading ? v.loading : detection ? v.detecting : busy}</small>}
       </div>
 
       <div className="card">
@@ -480,7 +509,7 @@ export default function Visualizer({ hidden }) {
 
       {ready && !editing && (
         <div className="card">
-          <button type="button" className="pill" disabled={pending || !!busy || !!detection} onClick={exportPng}>{v.save}</button>
+          <button type="button" className="pill" disabled={loading || pending || !!busy || !!detection} onClick={exportPng}>{v.save}</button>
           <small className="muted">{v.disclaimer}</small>
         </div>
       )}

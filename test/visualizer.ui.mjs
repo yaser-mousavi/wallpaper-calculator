@@ -66,7 +66,16 @@ ok(!doc.querySelector(".vz select, .vz input[inputmode=decimal]"), "پیش‌ن�
 
 // ۲) آپلود عکس‌ها
 const files = doc.querySelectorAll('.vz input[type="file"]');
+// Complete the obsolete request last. It must not replace the new photo.
+const decode = w.createImageBitmap;
+let finishOld;
+w.createImageBitmap = (file) => file.name === "old.jpg"
+  ? new Promise((resolve) => { finishOld = resolve; })
+  : decode(file);
+await upload(files[0], "old.jpg");
 await upload(files[0], "room.jpg");
+await act(async () => { finishOld({ width: 500, height: 300, close() {} }); await wait(30); });
+ok(doc.querySelector(".vz-canvas").width === 800, "بارگذاری دیرتر عکس قبلی، انتخاب جدید را عوض نمی‌کند");
 ok(!doc.querySelector(".vz-stage").hidden, "بعد از انتخاب عکس دیوار، صحنه نمایش داده می‌شود");
 ok(/عکس کاغذ دیواری رو هم/.test(doc.querySelector(".vz").textContent), "قبل از عکس کاغذ، پیام لازم نمایش داده می‌شود");
 await upload(files[1], "paper.jpg");
@@ -135,6 +144,18 @@ setInput(sensitivity, "20");
 setInput(sensitivity, "95");
 await act(async () => { await wait(350); });
 ok(selectedPixel(480, 360)[3] > 0 && selectedPixel(200, 300)[3] === 61, "آخرین حساسیت و حفظ انتخاب دستی");
+// Move the entire left edge to exclude the object.
+pointer(overlay, "pointerdown", 70, 70);
+pointer(overlay, "pointermove", 350, 70);
+pointer(overlay, "pointerup", 350, 70);
+pointer(overlay, "pointerdown", 98, 500);
+pointer(overlay, "pointermove", 350, 500);
+pointer(overlay, "pointerup", 350, 500);
+await act(async () => { await wait(350); });
+ok(selectedPixel(480, 360)[3] === 0 && selectedPixel(200, 300)[3] === 61, "تشخیص دوباره با کادر جدید و حفظ قلم");
+click(undoBtn);
+click(undoBtn);
+ok(selectedPixel(480, 360)[3] > 0, "برگشت از تغییر کادر و تشخیص");
 setInput(sensitivity, "5");
 await act(async () => { await wait(350); });
 ok(selectedPixel(480, 360)[3] === 0, "کم کردن حساسیت انتخاب خودکار را تغییر می‌دهد");
